@@ -1,0 +1,10 @@
+name: docker-compose
+
+services:
+  cardano-signer:
+    build: ./cardano-signer
+    environment:
+      MAX_TX_PER_HOUR: 10
+      MAX_LOVELACE_PER_TX: 2000000
+    restart: unless-stopped
+
