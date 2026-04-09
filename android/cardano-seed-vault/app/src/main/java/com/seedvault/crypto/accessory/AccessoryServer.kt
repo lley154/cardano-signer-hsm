@@ -5,12 +5,32 @@ import android.hardware.usb.UsbManager
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Size of the buffer we wrap around the AOA FileInputStream. MUST be at least
+ * as large as Android's `f_accessory` driver's BULK_BUFFER_SIZE (16 KiB on
+ * every kernel that ships AOA), and ideally a bit larger.
+ *
+ * Why this matters: `f_accessory.acc_read()` does
+ *
+ *     xfer = min(req->actual, count); copy_to_user(...); requeue_req;
+ *
+ * — i.e. if userspace asks for fewer bytes than the URB actually contains, the
+ * leftover bytes are silently DROPPED when the URB is requeued. A naive
+ * `FileInputStream.read()` (the no-arg, single-byte form) hits this every time
+ * and loses the rest of whatever bulk packet just landed. Wrapping the FD in
+ * a `BufferedInputStream` with a buffer ≥ BULK_BUFFER_SIZE makes the
+ * underlying read pull a full URB's worth in one syscall, then serves it to
+ * the framing layer in whatever-sized chunks the framing layer asks for.
+ */
+private const val ACCESSORY_READ_BUFFER_SIZE: Int = 16 * 1024
 
 private const val TAG = "SeedVault"
 
@@ -69,7 +89,15 @@ class AccessoryServer(
 
         thread = Thread {
             Log.i(TAG, "AccessoryServer-IO thread started")
-            val input = FileInputStream(openedFd.fileDescriptor)
+            // BufferedInputStream is required, not optional. See the comment
+            // on ACCESSORY_READ_BUFFER_SIZE — `f_accessory.acc_read()` drops
+            // any URB bytes the userspace caller doesn't consume, so the
+            // underlying read MUST be one large bulk pull. The framing layer
+            // then reads from the in-memory buffer.
+            val input: InputStream = BufferedInputStream(
+                FileInputStream(openedFd.fileDescriptor),
+                ACCESSORY_READ_BUFFER_SIZE,
+            )
             val output = FileOutputStream(openedFd.fileDescriptor)
             try {
                 runLoop(input, output)
