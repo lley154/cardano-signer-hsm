@@ -22,6 +22,9 @@ pub enum SignerError {
     #[error("invalid mnemonic: {0}")]
     InvalidMnemonic(String),
 
+    #[error("invalid recipient: {0}")]
+    InvalidRecipient(String),
+
     #[error("signing error: {0}")]
     SigningError(String),
 
@@ -41,6 +44,7 @@ impl IntoResponse for SignerError {
             SignerError::NotProvisioned => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             SignerError::AlreadyProvisioned => (StatusCode::CONFLICT, self.to_string()),
             SignerError::InvalidMnemonic(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            SignerError::InvalidRecipient(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             SignerError::RateLimitExceeded => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             SignerError::PolicyViolation(_) => (StatusCode::FORBIDDEN, self.to_string()),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, self.to_string()),

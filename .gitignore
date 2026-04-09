@@ -39,3 +39,6 @@ captures/
 .env
 .env.*
 !.env.example
+
+# Runtime — signer Unix socket bind mount
+/run/

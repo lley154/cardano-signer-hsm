@@ -3,8 +3,10 @@
 //! Test vectors generated using pycardano's BIP32ED25519PrivateKey.sign()
 //! and Python's cbor2 library for CBOR encoding.
 
-use cardano_signer::derivation::derive_payment_key;
-use cardano_signer::signer::{extract_tx_parts, sign_raw_hash, sign_transaction};
+use cardano_signer::derivation::{decode_address_bech32, derive_address, derive_payment_key};
+use cardano_signer::signer::{
+    extract_outputs, extract_tx_parts, sign_raw_hash, sign_transaction, validate_outputs, TxOutput,
+};
 
 const TEST_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
 
@@ -183,6 +185,335 @@ fn test_different_keys_different_signatures() {
 // ============================================================
 // Signed transaction structure
 // ============================================================
+
+// ============================================================
+// CBOR helpers for building test tx bodies
+// ============================================================
+
+/// CBOR-encode an unsigned integer in the smallest valid form.
+fn encode_uint(buf: &mut Vec<u8>, n: u64) {
+    if n <= 23 {
+        buf.push(n as u8);
+    } else if n <= 0xff {
+        buf.push(0x18);
+        buf.push(n as u8);
+    } else if n <= 0xffff {
+        buf.push(0x19);
+        buf.extend_from_slice(&(n as u16).to_be_bytes());
+    } else if n <= 0xffff_ffff {
+        buf.push(0x1a);
+        buf.extend_from_slice(&(n as u32).to_be_bytes());
+    } else {
+        buf.push(0x1b);
+        buf.extend_from_slice(&n.to_be_bytes());
+    }
+}
+
+/// CBOR-encode a byte string with the appropriate length prefix.
+fn encode_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = bytes.len();
+    if len <= 23 {
+        buf.push(0x40 + len as u8);
+    } else if len <= 0xff {
+        buf.push(0x58);
+        buf.push(len as u8);
+    } else {
+        buf.push(0x59);
+        buf.extend_from_slice(&(len as u16).to_be_bytes());
+    }
+    buf.extend_from_slice(bytes);
+}
+
+/// CBOR-encode an array length header.
+fn encode_array_len(buf: &mut Vec<u8>, len: u64) {
+    if len <= 23 {
+        buf.push(0x80 + len as u8);
+    } else if len <= 0xff {
+        buf.push(0x98);
+        buf.push(len as u8);
+    } else {
+        buf.push(0x99);
+        buf.extend_from_slice(&(len as u16).to_be_bytes());
+    }
+}
+
+/// Build a minimal Cardano tx body in legacy format: `{0: inputs, 1: outputs, 2: fee}`
+/// with one fake input and the supplied outputs (each `[address, lovelace]`).
+fn build_test_tx_body_legacy(outputs: &[(Vec<u8>, u64)]) -> Vec<u8> {
+    let mut buf = Vec::new();
+
+    // map(3)
+    buf.push(0xa3);
+
+    // key 0 (inputs) = [[bytes(32), 0]]
+    buf.push(0x00);
+    buf.push(0x81); // array(1)
+    buf.push(0x82); // array(2): [tx_id, index]
+    buf.push(0x58);
+    buf.push(0x20);
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.push(0x00); // index 0
+
+    // key 1 (outputs)
+    buf.push(0x01);
+    encode_array_len(&mut buf, outputs.len() as u64);
+    for (addr, value) in outputs {
+        buf.push(0x82); // array(2): [addr, value]
+        encode_bytes(&mut buf, addr);
+        encode_uint(&mut buf, *value);
+    }
+
+    // key 2 (fee)
+    buf.push(0x02);
+    encode_uint(&mut buf, 200_000);
+
+    buf
+}
+
+/// Build a Cardano tx body using the Babbage output map format.
+fn build_test_tx_body_babbage(outputs: &[(Vec<u8>, u64)]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(0xa3); // map(3)
+
+    // inputs (same as legacy)
+    buf.push(0x00);
+    buf.push(0x81);
+    buf.push(0x82);
+    buf.push(0x58);
+    buf.push(0x20);
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.push(0x00);
+
+    // outputs as babbage maps
+    buf.push(0x01);
+    encode_array_len(&mut buf, outputs.len() as u64);
+    for (addr, value) in outputs {
+        buf.push(0xa2); // map(2): {0: addr, 1: value}
+        buf.push(0x00);
+        encode_bytes(&mut buf, addr);
+        buf.push(0x01);
+        encode_uint(&mut buf, *value);
+    }
+
+    // fee
+    buf.push(0x02);
+    encode_uint(&mut buf, 200_000);
+
+    buf
+}
+
+/// Build a tx body whose output uses the multi-asset value form
+/// `[lovelace, multiasset_map]`.
+fn build_test_tx_body_multiasset(addr: &[u8], lovelace: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(0xa3); // map(3)
+
+    // inputs
+    buf.push(0x00);
+    buf.push(0x81);
+    buf.push(0x82);
+    buf.push(0x58);
+    buf.push(0x20);
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.push(0x00);
+
+    // outputs
+    buf.push(0x01);
+    buf.push(0x81); // array(1)
+    buf.push(0x82); // array(2): [addr, value]
+    encode_bytes(&mut buf, addr);
+    buf.push(0x82); // array(2): [lovelace, multiasset_map]
+    encode_uint(&mut buf, lovelace);
+    buf.push(0xa0); // empty multi-asset map
+
+    // fee
+    buf.push(0x02);
+    encode_uint(&mut buf, 200_000);
+
+    buf
+}
+
+/// Compute the wallet's own address bytes from the test mnemonic.
+fn own_address_bytes() -> Vec<u8> {
+    let key = derive_payment_key(TEST_MNEMONIC, "").unwrap();
+    let pub_key = key.public_key();
+    let addr = derive_address(&pub_key, "preprod").unwrap();
+    decode_address_bech32(&addr, "preprod").unwrap()
+}
+
+/// A second valid 29-byte testnet address (header byte 0x60 + arbitrary keyhash).
+fn other_address_bytes() -> Vec<u8> {
+    let mut bytes = vec![0x60];
+    bytes.extend_from_slice(&[0xAB; 28]);
+    bytes
+}
+
+// ============================================================
+// extract_outputs tests
+// ============================================================
+
+#[test]
+fn test_extract_outputs_legacy_single() {
+    let addr = own_address_bytes();
+    let body = build_test_tx_body_legacy(&[(addr.clone(), 5_000_000)]);
+    let outputs = extract_outputs(&body).unwrap();
+
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].address, addr);
+    assert_eq!(outputs[0].lovelace, 5_000_000);
+}
+
+#[test]
+fn test_extract_outputs_legacy_multiple() {
+    let a = own_address_bytes();
+    let b = other_address_bytes();
+    let body = build_test_tx_body_legacy(&[(a.clone(), 1_000_000), (b.clone(), 2_500_000)]);
+    let outputs = extract_outputs(&body).unwrap();
+
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].address, a);
+    assert_eq!(outputs[0].lovelace, 1_000_000);
+    assert_eq!(outputs[1].address, b);
+    assert_eq!(outputs[1].lovelace, 2_500_000);
+}
+
+#[test]
+fn test_extract_outputs_babbage_format() {
+    let addr = own_address_bytes();
+    let body = build_test_tx_body_babbage(&[(addr.clone(), 7_500_000)]);
+    let outputs = extract_outputs(&body).unwrap();
+
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].address, addr);
+    assert_eq!(outputs[0].lovelace, 7_500_000);
+}
+
+#[test]
+fn test_extract_outputs_with_multiasset_value() {
+    let addr = other_address_bytes();
+    let body = build_test_tx_body_multiasset(&addr, 1_234_567);
+    let outputs = extract_outputs(&body).unwrap();
+
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].address, addr);
+    // Only the lovelace component is enforced; native tokens are ignored.
+    assert_eq!(outputs[0].lovelace, 1_234_567);
+}
+
+#[test]
+fn test_extract_outputs_rejects_non_map() {
+    let mut buf = vec![0x80]; // empty array
+    assert!(extract_outputs(&mut buf).is_err());
+}
+
+#[test]
+fn test_extract_outputs_rejects_missing_outputs() {
+    // Map with only inputs (key 0) and fee (key 2), no outputs (key 1)
+    let mut buf = Vec::new();
+    buf.push(0xa2); // map(2)
+    buf.push(0x00);
+    buf.push(0x81);
+    buf.push(0x82);
+    buf.push(0x58);
+    buf.push(0x20);
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.push(0x00);
+    buf.push(0x02);
+    encode_uint(&mut buf, 200_000);
+
+    assert!(extract_outputs(&buf).is_err());
+}
+
+// ============================================================
+// validate_outputs tests
+// ============================================================
+
+#[test]
+fn test_validate_outputs_allowlist_pass_self_only() {
+    let own = own_address_bytes();
+    let outputs = vec![TxOutput {
+        address: own.clone(),
+        lovelace: 100_000_000_000, // way above any cap
+    }];
+    // Allowlist contains only the wallet's own address; cap is tiny but
+    // self-outputs (change) don't count.
+    validate_outputs(&outputs, &own, &[own.clone()], 1).unwrap();
+}
+
+#[test]
+fn test_validate_outputs_allowlist_pass_with_extras() {
+    let own = own_address_bytes();
+    let extra = other_address_bytes();
+    let outputs = vec![
+        TxOutput { address: own.clone(), lovelace: 5_000_000 },
+        TxOutput { address: extra.clone(), lovelace: 2_000_000 },
+    ];
+    validate_outputs(&outputs, &own, &[own.clone(), extra.clone()], 5_000_000).unwrap();
+}
+
+#[test]
+fn test_validate_outputs_rejects_unallowlisted_address() {
+    let own = own_address_bytes();
+    let other = other_address_bytes();
+    let outputs = vec![TxOutput {
+        address: other,
+        lovelace: 1_000_000,
+    }];
+    let err = validate_outputs(&outputs, &own, &[own.clone()], 50_000_000).unwrap_err();
+    assert!(format!("{err}").contains("not in allowlist"));
+}
+
+#[test]
+fn test_validate_outputs_rejects_value_cap_exceeded() {
+    let own = own_address_bytes();
+    let extra = other_address_bytes();
+    let outputs = vec![
+        TxOutput { address: extra.clone(), lovelace: 5_000_001 },
+    ];
+    let err = validate_outputs(
+        &outputs,
+        &own,
+        &[own.clone(), extra.clone()],
+        5_000_000,
+    ).unwrap_err();
+    assert!(format!("{err}").contains("cap is 5000000"));
+}
+
+#[test]
+fn test_validate_outputs_change_to_self_does_not_count() {
+    let own = own_address_bytes();
+    let extra = other_address_bytes();
+    // Cap = 5_000_000. Change to self = 100 ADA (above cap). Send to extra = 4_999_999 (below).
+    let outputs = vec![
+        TxOutput { address: own.clone(), lovelace: 100_000_000 },
+        TxOutput { address: extra.clone(), lovelace: 4_999_999 },
+    ];
+    validate_outputs(
+        &outputs,
+        &own,
+        &[own.clone(), extra.clone()],
+        5_000_000,
+    ).unwrap();
+}
+
+#[test]
+fn test_validate_outputs_sums_multiple_non_self_outputs() {
+    let own = own_address_bytes();
+    let extra = other_address_bytes();
+    // Two outputs to the same external address, each below the cap, but
+    // their sum exceeds the cap.
+    let outputs = vec![
+        TxOutput { address: extra.clone(), lovelace: 3_000_000 },
+        TxOutput { address: extra.clone(), lovelace: 3_000_000 },
+    ];
+    let err = validate_outputs(
+        &outputs,
+        &own,
+        &[own.clone(), extra.clone()],
+        5_000_000,
+    ).unwrap_err();
+    assert!(format!("{err}").contains("cap is 5000000"));
+}
 
 /// Verify the signed transaction has valid CBOR structure.
 #[test]

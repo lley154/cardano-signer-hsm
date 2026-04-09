@@ -281,6 +281,35 @@ pub fn derive_address(pub_key: &[u8; KEY_LEN], network: &str) -> Result<String, 
     Ok(encoded)
 }
 
+/// Decode a bech32-encoded Cardano address into its raw bytes (header + payload).
+///
+/// Validates that the HRP matches the expected network:
+///   - `network = "mainnet"` requires HRP `addr`
+///   - any other network requires HRP `addr_test`
+///
+/// Returns the raw address bytes suitable for direct comparison against the
+/// address bytes encoded in a Cardano transaction output.
+pub fn decode_address_bech32(s: &str, network: &str) -> Result<Vec<u8>, SignerError> {
+    let (hrp, data) = bech32::decode(s)
+        .map_err(|e| SignerError::AddressError(format!("invalid bech32 address: {e}")))?;
+
+    let expected_hrp = match network {
+        "mainnet" => "addr",
+        _ => "addr_test",
+    };
+
+    if hrp.as_str() != expected_hrp {
+        return Err(SignerError::AddressError(format!(
+            "address HRP '{}' does not match network '{}' (expected '{}')",
+            hrp.as_str(),
+            network,
+            expected_hrp
+        )));
+    }
+
+    Ok(data)
+}
+
 /// Blake2b-224 hash (28 bytes), unkeyed.
 fn blake2b_224(data: &[u8]) -> [u8; 28] {
     let mut hasher = Blake2b::<U28>::new();
@@ -440,6 +469,42 @@ mod tests {
             addr, expected_addr,
             "address mismatch vs pycardano (no passphrase)"
         );
+    }
+
+    #[test]
+    fn test_decode_address_bech32_roundtrip() {
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let key = derive_payment_key(mnemonic, "").unwrap();
+        let pub_key = key.public_key();
+
+        let addr = derive_address(&pub_key, "preprod").unwrap();
+        let bytes = decode_address_bech32(&addr, "preprod").unwrap();
+
+        // 29 bytes for an enterprise address (1 header + 28 keyhash)
+        assert_eq!(bytes.len(), 29);
+        // Header byte: type=6 (enterprise), network=0 (testnet) → 0x60
+        assert_eq!(bytes[0], 0x60);
+    }
+
+    #[test]
+    fn test_decode_address_bech32_wrong_network() {
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let key = derive_payment_key(mnemonic, "").unwrap();
+        let pub_key = key.public_key();
+
+        let testnet_addr = derive_address(&pub_key, "preprod").unwrap();
+        // Decoding a testnet address as mainnet should fail
+        assert!(decode_address_bech32(&testnet_addr, "mainnet").is_err());
+
+        let mainnet_addr = derive_address(&pub_key, "mainnet").unwrap();
+        // Decoding a mainnet address as preprod should fail
+        assert!(decode_address_bech32(&mainnet_addr, "preprod").is_err());
+    }
+
+    #[test]
+    fn test_decode_address_bech32_invalid() {
+        assert!(decode_address_bech32("not_a_real_address", "preprod").is_err());
+        assert!(decode_address_bech32("addr_test1invalid", "preprod").is_err());
     }
 
     #[test]

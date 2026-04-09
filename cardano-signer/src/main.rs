@@ -1,4 +1,5 @@
-use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 use cardano_signer::policy::Policy;
@@ -20,12 +21,55 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(50_000_000);
 
+    let socket_path: PathBuf = std::env::var("SIGNER_SOCKET_PATH")
+        .unwrap_or_else(|_| "/run/signer/signer.socket".to_string())
+        .into();
+
     let policy = Policy::new(max_tx_per_hour, max_lovelace_per_tx);
     let (app, _state) = cardano_signer::build_router(policy);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], 8932));
-    tracing::info!("cardano-signer listening on {}", addr);
+    // Remove any stale socket file from a previous run.
+    if socket_path.exists() {
+        if let Err(e) = std::fs::remove_file(&socket_path) {
+            tracing::error!("failed to remove stale socket {}: {}", socket_path.display(), e);
+            std::process::exit(1);
+        }
+    }
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    // Ensure the parent directory exists (it normally does via the Docker bind mount).
+    if let Some(parent) = socket_path.parent() {
+        if !parent.exists() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                tracing::error!("failed to create socket dir {}: {}", parent.display(), e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let listener = match tokio::net::UnixListener::bind(&socket_path) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("failed to bind unix socket {}: {}", socket_path.display(), e);
+            std::process::exit(1);
+        }
+    };
+
+    // chmod 0666 so the host user running the provisioning script and the
+    // agent container (typically running as root inside its own UID namespace)
+    // can both read/write the socket. The bind-mounted directory's filesystem
+    // permissions on the host are the real access boundary.
+    if let Err(e) = std::fs::set_permissions(
+        &socket_path,
+        std::fs::Permissions::from_mode(0o666),
+    ) {
+        tracing::error!("failed to chmod socket {}: {}", socket_path.display(), e);
+        std::process::exit(1);
+    }
+
+    tracing::info!("cardano-signer listening on unix:{}", socket_path.display());
+
+    if let Err(e) = axum::serve(listener, app).await {
+        tracing::error!("server error: {}", e);
+        std::process::exit(1);
+    }
 }

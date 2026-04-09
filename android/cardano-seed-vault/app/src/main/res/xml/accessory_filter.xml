@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  USB Accessory match rules. The OS routes a USB Open Accessory connection to
+  this app only when the host advertises matching manufacturer/model/version
+  strings via the AOA SET_STRING control transfer.
+
+  These three strings MUST match what scripts/aoa_client.py sends in
+  ACCESSORY_STRINGS — any change here requires the same change there.
+-->
+<resources>
+    <usb-accessory
+        manufacturer="CardanoHsm"
+        model="SeedVault"
+        version="1.0" />
+</resources>

@@ -1,0 +1,37 @@
+# Cardano Seed Vault — Android Open Accessory mode
+#
+# Without this rule, talking to the phone over USB requires sudo on Linux
+# because /dev/bus/usb/* nodes are owned by root by default.
+#
+# Install:
+#   sudo cp scripts/99-cardano-seed-vault.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+#
+# Make sure your user is in the plugdev group:
+#   sudo usermod -aG plugdev $USER
+#   (then log out and back in)
+
+# Phones already in AOA accessory mode (Google's reserved VID + accessory PIDs).
+#
+# In addition to setting the access mode/group so non-root users can talk
+# to the device, we set power/control=on to DISABLE Linux USB autosuspend.
+# Without this, the kernel parks an idle accessory device into low-power
+# mode after the default 2 s autosuspend delay, and the next bulk transfer
+# either hangs (until libusb's URB times out) or fails outright with
+# `[Errno 110] Operation timed out`. The device descriptor stays visible
+# to `lsusb` the entire time, which makes the failure mode confusing.
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d00", MODE="0660", GROUP="plugdev", ATTR{power/control}="on"
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d01", MODE="0660", GROUP="plugdev", ATTR{power/control}="on"
+
+# Phones in normal Android mode — needed so we can send the AOA START
+# control transfer to flip them into accessory mode in the first place.
+# Match by Google VID first, then a few of the most common Android-OEM VIDs.
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="04e8", MODE="0660", GROUP="plugdev"  # Samsung
+SUBSYSTEM=="usb", ATTR{idVendor}=="22b8", MODE="0660", GROUP="plugdev"  # Motorola
+SUBSYSTEM=="usb", ATTR{idVendor}=="2717", MODE="0660", GROUP="plugdev"  # Xiaomi
+SUBSYSTEM=="usb", ATTR{idVendor}=="12d1", MODE="0660", GROUP="plugdev"  # Huawei
+SUBSYSTEM=="usb", ATTR{idVendor}=="1004", MODE="0660", GROUP="plugdev"  # LG
+SUBSYSTEM=="usb", ATTR{idVendor}=="0fce", MODE="0660", GROUP="plugdev"  # Sony
+SUBSYSTEM=="usb", ATTR{idVendor}=="0bb4", MODE="0660", GROUP="plugdev"  # HTC / OnePlus

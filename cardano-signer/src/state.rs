@@ -25,14 +25,26 @@ pub struct ProvisionedKey {
     pub key: ExtendedKey,
     pub address: String,
     pub network: String,
+    /// Raw bytes of the wallet's own address (header + payload). Used to
+    /// recognise change outputs so they don't count toward the value cap.
+    pub own_address_bytes: Vec<u8>,
+    /// All addresses (own + provisioned extras) that may appear in tx outputs.
+    /// Stored as raw bytes for direct comparison against CBOR-encoded outputs.
+    pub allowed_recipients: Vec<Vec<u8>>,
 }
 
 impl Drop for ProvisionedKey {
     fn drop(&mut self) {
-        // ExtendedKey already implements Zeroize via derive
-        // Address is not sensitive (it's public), but clear it anyway
+        // ExtendedKey already implements Zeroize via derive.
+        // The address strings and allowlist bytes are not sensitive (addresses
+        // are public), but clear them anyway for hygiene.
         self.address.zeroize();
         self.network.zeroize();
+        self.own_address_bytes.zeroize();
+        for entry in &mut self.allowed_recipients {
+            entry.zeroize();
+        }
+        self.allowed_recipients.clear();
     }
 }
 

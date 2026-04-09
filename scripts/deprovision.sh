@@ -6,6 +6,7 @@ set -euo pipefail
 COMPOSE_PROJECT="docker-compose"
 SIGNER_SERVICE="cardano-signer"
 PHONE_SEED_PORT=8730
+SIGNER_SOCKET="${SIGNER_SOCKET:-./run/signer.socket}"
 
 echo "=== Deprovisioning cardano-signer ==="
 
@@ -13,20 +14,16 @@ echo "=== Deprovisioning cardano-signer ==="
 echo "Step 1/3: Restarting signer container (in-memory keys will be destroyed)…"
 docker compose -p "$COMPOSE_PROJECT" restart "$SIGNER_SERVICE"
 
-# 2. Wait for signer to be healthy again and confirm it is unprovisioned
+# 2. Wait for signer to be healthy again and confirm it is unprovisioned.
+#    The signer recreates its unix socket on startup; poll until it appears
+#    and reports provisioned:false.
 echo "Step 2/3: Waiting for signer to come back up…"
 for i in $(seq 1 10); do
-    CONTAINER_ID=$(docker compose -p "$COMPOSE_PROJECT" ps -q "$SIGNER_SERVICE" 2>/dev/null || true)
-    if [ -z "$CONTAINER_ID" ]; then
+    if [ ! -S "$SIGNER_SOCKET" ]; then
         sleep 1
         continue
     fi
-    IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CONTAINER_ID" 2>/dev/null || true)
-    if [ -z "$IP" ]; then
-        sleep 1
-        continue
-    fi
-    HEALTH=$(curl -s --max-time 2 "http://${IP}:8932/health" 2>/dev/null || true)
+    HEALTH=$(curl -s --max-time 2 --unix-socket "$SIGNER_SOCKET" http://signer/health 2>/dev/null || true)
     if echo "$HEALTH" | grep -q '"provisioned":false'; then
         echo "  Signer is up and unprovisioned ✓"
         break

@@ -1,0 +1,11 @@
+# Host-side runtime dependencies for scripts/provision_key.py
+#
+# Install with:  pip install -r scripts/requirements.txt
+#
+# Note: pyusb requires libusb-1.0 to be installed at the OS level.
+#   - Debian/Ubuntu:  sudo apt install libusb-1.0-0
+#   - Fedora/RHEL:    sudo dnf install libusbx
+#   - macOS:          brew install libusb
+#   - Windows:        install via Zadig (one-time WinUSB driver setup)
+httpx>=0.27
+pyusb>=1.2.1

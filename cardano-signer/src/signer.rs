@@ -112,6 +112,231 @@ pub fn extract_tx_parts(tx_bytes: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), S
     }
 }
 
+/// A single transaction output extracted from a Cardano tx body.
+///
+/// `address` holds the raw address bytes (header + payload) exactly as they
+/// appear in the CBOR — directly comparable to `decode_address_bech32` output.
+/// `lovelace` is the ADA amount; native tokens are intentionally ignored
+/// because the configured value cap is denominated in lovelace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxOutput {
+    pub address: Vec<u8>,
+    pub lovelace: u64,
+}
+
+/// Extract the outputs (key 1) from a Cardano transaction body CBOR map.
+///
+/// Cardano tx bodies are encoded as `{0: inputs, 1: outputs, 2: fee, ...}`.
+/// Each output is one of two formats:
+///
+/// - **Legacy** (Mary and earlier): `[address_bytes, value]` where value is
+///   either `u64` (lovelace only) or `[u64, multiasset_map]` (multi-asset).
+/// - **Babbage and later**: `{0: address_bytes, 1: value, 2: datum_option, 3: script_ref}`.
+///
+/// Both formats are accepted. Multi-asset values decode to just the lovelace
+/// component; tokens are ignored for cap-enforcement purposes.
+pub fn extract_outputs(body_cbor: &[u8]) -> Result<Vec<TxOutput>, SignerError> {
+    use minicbor::Decoder;
+
+    let mut decoder = Decoder::new(body_cbor);
+
+    let map_len = decoder
+        .map()
+        .map_err(|e| SignerError::CborError(format!("tx body is not a CBOR map: {e}")))?;
+
+    let n = map_len.ok_or_else(|| {
+        SignerError::CborError("indefinite-length tx body maps are not supported".to_string())
+    })?;
+
+    let mut outputs: Option<Vec<TxOutput>> = None;
+
+    for _ in 0..n {
+        let key = decoder
+            .u64()
+            .map_err(|e| SignerError::CborError(format!("tx body map key: {e}")))?;
+        if key == 1 {
+            outputs = Some(parse_outputs_array(&mut decoder)?);
+        } else {
+            skip_cbor_value(&mut decoder)?;
+        }
+    }
+
+    outputs.ok_or_else(|| SignerError::CborError("tx body has no outputs (key 1)".to_string()))
+}
+
+/// Parse a CBOR array of transaction outputs.
+fn parse_outputs_array(decoder: &mut minicbor::Decoder<'_>) -> Result<Vec<TxOutput>, SignerError> {
+    let len = decoder
+        .array()
+        .map_err(|e| SignerError::CborError(format!("outputs is not an array: {e}")))?;
+    let n = len.ok_or_else(|| {
+        SignerError::CborError("indefinite-length outputs arrays are not supported".to_string())
+    })?;
+
+    let mut outs = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        outs.push(parse_single_output(decoder)?);
+    }
+    Ok(outs)
+}
+
+/// Parse a single transaction output (handles both legacy and Babbage formats).
+fn parse_single_output(decoder: &mut minicbor::Decoder<'_>) -> Result<TxOutput, SignerError> {
+    use minicbor::data::Type;
+
+    let dt = decoder
+        .datatype()
+        .map_err(|e| SignerError::CborError(format!("output datatype: {e}")))?;
+
+    match dt {
+        Type::Array | Type::ArrayIndef => {
+            // Legacy format: [address, value, ?datum_hash]
+            let len = decoder
+                .array()
+                .map_err(|e| SignerError::CborError(format!("legacy output array: {e}")))?;
+            let n = len.unwrap_or(0);
+            if n < 2 {
+                return Err(SignerError::CborError(format!(
+                    "legacy output must have at least 2 elements, got {n}"
+                )));
+            }
+
+            let address = decoder
+                .bytes()
+                .map_err(|e| SignerError::CborError(format!("legacy output address: {e}")))?
+                .to_vec();
+            let lovelace = parse_value(decoder)?;
+
+            // Skip any remaining trailing fields (e.g. legacy datum_hash)
+            for _ in 2..n {
+                skip_cbor_value(decoder)?;
+            }
+
+            Ok(TxOutput { address, lovelace })
+        }
+        Type::Map | Type::MapIndef => {
+            // Babbage format: {0: address, 1: value, 2: datum_option, 3: script_ref}
+            let len = decoder
+                .map()
+                .map_err(|e| SignerError::CborError(format!("babbage output map: {e}")))?;
+            let n = len.ok_or_else(|| {
+                SignerError::CborError("indefinite-length output maps are not supported".to_string())
+            })?;
+
+            let mut address: Option<Vec<u8>> = None;
+            let mut lovelace: Option<u64> = None;
+
+            for _ in 0..n {
+                let key = decoder
+                    .u64()
+                    .map_err(|e| SignerError::CborError(format!("babbage output key: {e}")))?;
+                match key {
+                    0 => {
+                        address = Some(
+                            decoder
+                                .bytes()
+                                .map_err(|e| {
+                                    SignerError::CborError(format!("babbage output address: {e}"))
+                                })?
+                                .to_vec(),
+                        );
+                    }
+                    1 => {
+                        lovelace = Some(parse_value(decoder)?);
+                    }
+                    _ => skip_cbor_value(decoder)?,
+                }
+            }
+
+            let address = address.ok_or_else(|| {
+                SignerError::CborError("babbage output missing address (key 0)".to_string())
+            })?;
+            let lovelace = lovelace.ok_or_else(|| {
+                SignerError::CborError("babbage output missing value (key 1)".to_string())
+            })?;
+
+            Ok(TxOutput { address, lovelace })
+        }
+        other => Err(SignerError::CborError(format!(
+            "unexpected output datatype: {other:?}"
+        ))),
+    }
+}
+
+/// Parse a Cardano output value: either a CBOR uint (lovelace only) or
+/// `[lovelace, multiasset_map]`. Returns just the lovelace amount.
+fn parse_value(decoder: &mut minicbor::Decoder<'_>) -> Result<u64, SignerError> {
+    use minicbor::data::Type;
+
+    let dt = decoder
+        .datatype()
+        .map_err(|e| SignerError::CborError(format!("value datatype: {e}")))?;
+
+    match dt {
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 => decoder
+            .u64()
+            .map_err(|e| SignerError::CborError(format!("value uint: {e}"))),
+        Type::Array | Type::ArrayIndef => {
+            let len = decoder
+                .array()
+                .map_err(|e| SignerError::CborError(format!("value array: {e}")))?;
+            let n = len.unwrap_or(0);
+            if n < 1 {
+                return Err(SignerError::CborError(
+                    "multi-asset value must have at least 1 element".to_string(),
+                ));
+            }
+            let lovelace = decoder
+                .u64()
+                .map_err(|e| SignerError::CborError(format!("value lovelace: {e}")))?;
+            // Skip the multi-asset map (and anything else trailing)
+            for _ in 1..n {
+                skip_cbor_value(decoder)?;
+            }
+            Ok(lovelace)
+        }
+        other => Err(SignerError::CborError(format!(
+            "unexpected value datatype: {other:?}"
+        ))),
+    }
+}
+
+/// Validate transaction outputs against the recipient allowlist and lovelace cap.
+///
+/// Rules:
+///   1. Every output address must be present in `allowed`.
+///   2. The sum of `lovelace` for outputs whose address is **not** the wallet's
+///      own (`own_address`) must not exceed `max_lovelace_per_tx`. Change
+///      outputs to self do not count toward the cap.
+pub fn validate_outputs(
+    outputs: &[TxOutput],
+    own_address: &[u8],
+    allowed: &[Vec<u8>],
+    max_lovelace_per_tx: u64,
+) -> Result<(), SignerError> {
+    let mut total_to_others: u64 = 0;
+
+    for out in outputs {
+        if !allowed.iter().any(|a| a.as_slice() == out.address.as_slice()) {
+            return Err(SignerError::PolicyViolation(format!(
+                "output address not in allowlist: {}",
+                hex::encode(&out.address)
+            )));
+        }
+        if out.address.as_slice() != own_address {
+            total_to_others = total_to_others.saturating_add(out.lovelace);
+        }
+    }
+
+    if total_to_others > max_lovelace_per_tx {
+        return Err(SignerError::PolicyViolation(format!(
+            "tx sends {total_to_others} lovelace to non-self addresses; cap is {max_lovelace_per_tx}"
+        )));
+    }
+
+    Ok(())
+}
+
 /// Skip a single CBOR value (any type, including nested structures).
 fn skip_cbor_value(decoder: &mut minicbor::Decoder<'_>) -> Result<(), SignerError> {
     use minicbor::data::Type;

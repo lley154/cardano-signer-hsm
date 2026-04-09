@@ -6,5 +6,10 @@ services:
     environment:
       MAX_TX_PER_HOUR: 10
       MAX_LOVELACE_PER_TX: 2000000
+      SIGNER_SOCKET_PATH: /run/signer/signer.socket
+    volumes:
+      # Bind-mount a host directory for the unix socket. The signer creates
+      # /run/signer/signer.socket inside the container; the host (and any other
+      # service that mounts this same directory) reaches it via ./run/signer.socket.
+      - ./run:/run/signer
     restart: unless-stopped
-

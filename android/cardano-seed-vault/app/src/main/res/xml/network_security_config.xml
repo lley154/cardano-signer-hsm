@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  This app does NOT request the INTERNET permission and never makes any
+  network calls. The seed leaves the phone over a USB Open Accessory (AOA)
+  bulk endpoint, not a TCP socket. This config is the belt-and-braces:
+  even if a future bug or library snuck in a network call, it would be
+  blocked because all cleartext is denied and there are no allowed HTTPS
+  domains either.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>
