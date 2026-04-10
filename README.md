@@ -317,9 +317,10 @@ Usage is described in [Provisioning](#provisioning) below.
 
 ## Provisioning
 
-Provisioning is a two-step process: a host-side AOA handshake followed by a container-side seed transfer.
+Provisioning is a three-step process: a host-side AOA handshake followed by a container-side seed transfer.
+### Step 1: Connect the phone to the laptop using a USB cable
 
-### Step 1: AOA handshake on the host
+### Step 2: AOA handshake on the host
 
 Run the handshake script on the **host** (not in Docker). This switches the phone from MTP to AOA accessory mode and guides you through the on-phone consent flow:
 
@@ -336,7 +337,7 @@ The script prints a numbered checklist. On your phone:
 
 > **Requires:** Python 3.10+ and `pyusb` on the host (`pip install pyusb`). See [Prerequisites](#prerequisites).
 
-### Step 2: Seed transfer via the provisioner container
+### Step 3: Seed transfer via the provisioner container
 
 Once the phone shows "Transferring seed…", launch the provisioner container:
 
