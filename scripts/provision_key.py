@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Provision the cardano-signer container with a seed from the Android app.
 
+Expects the phone to already be in AOA accessory mode — run
+scripts/aoa_handshake.py on the host first to drive the handshake.
+
 Workflow:
-  1. Drive the Android Open Accessory (AOA) handshake over USB to wake the
-     phone's seed-vault app, then read the mnemonic + passphrase over
-     the bulk endpoint.
+  1. Find the phone (already in accessory mode), open the bulk pipe,
+     and read the mnemonic + passphrase.
   2. POST /provision to the signer over its host-mounted unix socket.
   3. Verify via /health and /address.
-
-No USB debugging / Developer Options required on the phone — the seed
-transfer rides on standard USB Open Accessory just like Android Auto.
 """
 
 from __future__ import annotations
@@ -53,68 +52,6 @@ def zeroize(s: str) -> None:
         ctypes.memset(buf, 0, len(s))
     except Exception:
         pass
-
-
-# ---------------------------------------------------------------------------
-# Phone-side checklist + keypress sync
-# ---------------------------------------------------------------------------
-
-PHONE_CHECKLIST = """\
-  Now on your phone:
-    1. Tap Allow on "Use Cardano Seed Vault with this USB accessory?"
-       (do NOT check "Use by default")
-    2. Tap "Authenticate & Transfer"
-    3. Approve the biometric prompt
-    4. Enter your passphrase (or leave empty) and tap Continue
-    5. Wait for "Transferring seed…" to appear
-
-  Then return here and press ENTER to fetch the seed."""
-
-
-def wait_for_user_keypress() -> None:
-    """Block until the user presses ENTER, with friendly handling of EOF / ^C.
-
-    The keypress is the synchronization point that lets us collapse the USB-idle
-    window between AOA handshake and the first bulk write — by the time the
-    user presses ENTER, the phone has already opened the bulk pipe and is
-    actively draining, so the host write completes in microseconds instead of
-    sitting on a long blocked URB that a flaky cable can drop.
-    """
-    try:
-        input()
-    except EOFError:
-        # stdin is closed (piped, redirected, etc.). Treat as "go ahead".
-        pass
-    except KeyboardInterrupt:
-        sys.exit("\nAborted by user before fetching the seed.")
-
-
-def _check_autosuspend(session: "AoaSession") -> None:
-    """Warn if Linux USB autosuspend is enabled for this device.
-
-    "auto" means the kernel can park the bulk pipe in low-power mode and
-    cause bulk transfers to time out even though the device is still visible
-    to lsusb. "on" means autosuspend is disabled (the udev rule in
-    scripts/99-cardano-seed-vault.rules sets this for AOA devices).
-
-    Silent on the happy path; only prints when something looks off.
-    """
-    sysfs = session.device_sysfs_path()
-    if sysfs is None:
-        return
-    try:
-        with open(f"{sysfs}/power/control", "r", encoding="ascii") as fh:
-            state = fh.read().strip()
-    except OSError:
-        return
-    if state != "on":
-        print(
-            f"  WARNING: {sysfs}/power/control is '{state}', not 'on'. The "
-            f"bulk transfer may\n"
-            f"    time out under USB autosuspend. Reinstall the udev rule:\n"
-            f"      sudo cp scripts/99-cardano-seed-vault.rules /etc/udev/rules.d/\n"
-            f"      sudo udevadm control --reload-rules && sudo udevadm trigger"
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -229,57 +166,36 @@ def main() -> None:
 
     mnemonic = passphrase = ""
     client: httpx.Client | None = None
+    session: AoaSession | None = None
     try:
-        # 1. AOA — wake the phone, fetch seed
-        print("Step 1/3: Connecting to phone over USB Open Accessory…")
+        # 1. AOA — fetch seed from phone already in accessory mode
+        print("Step 1/3: Fetching seed from phone over USB…")
         try:
-            with AoaSession(device_serial=args.device_serial) as session:
-                # __enter__ has done ONLY the AOA handshake — the host
-                # holds no USB resources right now. We sit on a keypress
-                # prompt while the user works through the on-phone flow.
-                # No claimed interface = no idle device = Linux USB
-                # autosuspend has nothing to suspend.
-                print("  Handshake complete — phone is in accessory mode.")
-                print(PHONE_CHECKLIST)
-                wait_for_user_keypress()
-
-                # Now claim the interface fresh and immediately do the
-                # bulk transfers. The window between claim and write is
-                # microseconds, so the kernel never autosuspends.
-                print("  Fetching seed…")
-                try:
-                    session.open_endpoints()
-                    _check_autosuspend(session)
-                    response = session.request_seed()
-                except (AoaError, usb.core.USBError) as e:
-                    print()
-                    print(
-                        f"ERROR: USB transfer failed — {e}\n"
-                        f"\n"
-                        f"  USB descriptor dump:"
-                    )
-                    for line in session.all_endpoints_dump().splitlines():
-                        print(f"    {line}")
-                    sys.exit(
-                        f"\n  Troubleshooting:\n"
-                        f"    - If [Errno 110] (timed out): try a different "
-                        f"known-good USB-C cable\n"
-                        f"      plugged directly into the laptop (not "
-                        f"through a hub).\n"
-                        f"    - Check the kernel log for USB errors:\n"
-                        f"        sudo dmesg -t | grep -iE 'usb|xhci' | tail -30\n"
-                        f"    - For phone-side visibility, enable USB "
-                        f"debugging temporarily and run\n"
-                        f"      `adb logcat -s SeedVault` in another terminal "
-                        f"alongside this script.\n"
-                        f"      The script tolerates adbd holding interface 1."
-                    )
-                mnemonic = response["mnemonic"]
-                passphrase = response.get("passphrase", "")
-                word_count = len(mnemonic.split())
-                print(f"  Received {word_count}-word mnemonic")
-        except AoaError as e:
-            sys.exit(f"ERROR: USB transfer failed — {e}")
+            session = AoaSession.attach(device_serial=args.device_serial)
+            session.open_endpoints()
+            print("  Bulk pipe open — transferring seed…")
+            response = session.request_seed()
+        except (AoaError, usb.core.USBError) as e:
+            dump = session.all_endpoints_dump() if session else "(no session)"
+            print(
+                f"\nERROR: USB transfer failed — {e}\n"
+                f"\n"
+                f"  USB descriptor dump:"
+            )
+            for line in dump.splitlines():
+                print(f"    {line}")
+            sys.exit(
+                f"\n  Troubleshooting:\n"
+                f"    - Make sure aoa_handshake.py ran on the host first.\n"
+                f"    - If the phone is not in accessory mode, unplug and\n"
+                f"      retry from aoa_handshake.py.\n"
+                f"    - Check the kernel log for USB errors:\n"
+                f"        sudo dmesg -t | grep -iE 'usb|xhci' | tail -30"
+            )
+        mnemonic = response["mnemonic"]
+        passphrase = response.get("passphrase", "")
+        word_count = len(mnemonic.split())
+        print(f"  Received {word_count}-word mnemonic")
 
         # 2. Provision signer over the unix socket
         print(f"Step 2/3: Provisioning signer at unix:{args.signer_socket}…")
@@ -305,6 +221,8 @@ def main() -> None:
         # Always clean up
         zeroize(mnemonic)
         zeroize(passphrase)
+        if session is not None:
+            session.close()
         if client is not None:
             client.close()
 

@@ -217,7 +217,7 @@ def negotiate_accessory(dev: usb.core.Device) -> int:
     return version
 
 
-def wait_for_accessory_mode(timeout_seconds: float = 10.0) -> usb.core.Device:
+def wait_for_accessory_mode(timeout_seconds: float = 30.0) -> usb.core.Device:
     """Poll until a device with the AOA accessory PID appears."""
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
@@ -362,25 +362,22 @@ def _read_exactly(ep_in: usb.core.Endpoint, n: int, timeout_ms: int) -> bytes:
 # ---------------------------------------------------------------------------
 
 class AoaSession:
-    """Two-phase context manager for the AOA handshake + bulk pipe.
+    """Manages the AOA handshake and/or bulk pipe to the phone.
 
-    Phase 1 — `__enter__`: drive the AOA control transfers so the phone
-    re-enumerates with the accessory PID and the system consent dialog
-    appears. Then *immediately drop the device handle* without claiming
-    the interface.
+    There are two ways to create a session:
 
-    Phase 2 — [open_endpoints]: re-discover the device fresh, claim
-    interface 0, and find the bulk IN/OUT endpoints. Call this just
-    before [request_seed], NOT during `__enter__`.
+    1. **Context manager** (`with AoaSession() as s`): drives the full AOA
+       handshake (GET_PROTOCOL → SET_STRING → START → wait for re-enum),
+       then drops the device handle. Caller later calls [open_endpoints]
+       and [request_seed]. Used by `aoa_handshake.py` on the host.
 
-    Why two phases: if the host claims the interface during `__enter__`
-    and then waits on a long human-driven flow (Allow → biometric →
-    passphrase → keypress, easily 30+ s), Linux USB autosuspend kicks in
-    on the idle interface. By the time the host issues a bulk write,
-    the kernel has the device parked in low-power mode and the bulk
-    URB never gets acked — it times out with [Errno 110]. By contrast,
-    a freshly-claimed interface is immediately active, so the autosuspend
-    code path never gets a chance to run.
+    2. **AoaSession.attach()**: skips the handshake entirely — assumes the
+       phone is already in accessory mode. Caller calls [open_endpoints]
+       and [request_seed] immediately. Used by the provisioner container,
+       which starts after the host script has already switched the phone.
+
+    [open_endpoints] re-discovers the device, claims interface 0, and finds
+    the bulk IN/OUT endpoints. Call it just before [request_seed].
     """
 
     def __init__(self, device_serial: Optional[str] = None) -> None:
@@ -400,6 +397,25 @@ class AoaSession:
         # silent second re-enumeration (e.g. caused by the phone-side
         # openAccessory() triggering a USB reset).
         self._post_handshake_addr: Optional[tuple[int, int]] = None
+
+    @classmethod
+    def attach(cls, device_serial: Optional[str] = None) -> "AoaSession":
+        """Create a session for a phone that is already in accessory mode.
+
+        Use this instead of the context manager when the AOA handshake was
+        performed out-of-band (e.g. by aoa_handshake.py on the host) and the
+        phone has already re-enumerated with the accessory PID. Skips the
+        handshake and goes straight to [open_endpoints] / [request_seed].
+
+        The caller is responsible for calling close() when done.
+        """
+        session = cls(device_serial)
+        session._handshake_done = True
+        return session
+
+    def close(self) -> None:
+        """Release USB resources. Equivalent to __exit__."""
+        self.__exit__()
 
     def __enter__(self) -> "AoaSession":
         dev = find_android_device(self.device_serial)

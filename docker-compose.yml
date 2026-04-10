@@ -8,8 +8,44 @@ services:
       MAX_LOVELACE_PER_TX: 2000000
       SIGNER_SOCKET_PATH: /run/signer/signer.socket
     volumes:
-      # Bind-mount a host directory for the unix socket. The signer creates
-      # /run/signer/signer.socket inside the container; the host (and any other
-      # service that mounts this same directory) reaches it via ./run/signer.socket.
-      - ./run:/run/signer
+      # Named volume so the provisioner (and any future client) can mount the
+      # same /run/signer directory and reach the unix socket the signer creates
+      # at /run/signer/signer.socket.
+      - cardano-signer-ipc:/run/signer
     restart: unless-stopped
+
+  # One-shot provisioning container. Not started with `docker compose up` —
+  # gated behind the `provision` profile so it only runs on demand:
+  #
+  #   1. Run scripts/aoa_handshake.py on the HOST first to switch the phone
+  #      to AOA accessory mode and guide the user through the on-phone flow.
+  #   2. Then:
+  #        docker compose --profile provision run --rm provisioner
+  #        docker compose --profile provision run --rm provisioner --network mainnet
+  #
+  # The container finds the phone already in accessory mode (via the
+  # /dev/bus/usb volume mount), reads the seed over the bulk pipe, POSTs
+  # /provision to the signer, and exits.
+  provisioner:
+    build:
+      context: .
+      dockerfile: provisioner/Dockerfile
+    profiles: ["provision"]
+    depends_on:
+      - cardano-signer
+    environment:
+      SIGNER_SOCKET: /run/signer/signer.socket
+    volumes:
+      # Same named volume the signer mounts — gives us /run/signer/signer.socket.
+      - cardano-signer-ipc:/run/signer
+      # Host USB device tree. The phone must already be in accessory mode
+      # before the container starts (run aoa_handshake.py on the host first),
+      # so the device node is present at mount time — no hot-plug needed.
+      - /dev/bus/usb:/dev/bus/usb
+    # The container needs to open USB device nodes for bulk transfers.
+    # privileged gives unrestricted device cgroup access; a narrower
+    # alternative is `device_cgroup_rules: ['c 189:* rwm']` for USB major 189.
+    privileged: true
+
+volumes:
+  cardano-signer-ipc:

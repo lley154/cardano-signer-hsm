@@ -9,10 +9,18 @@ AI agent containers have a large attack surface (Python, Ollama, Telegram, web t
 A "software HSM" architecture that isolates key material from the agent:
 
 ```
-┌──────────────┐  USB Open      ┌───────────────────┐
-│  Android App │  Accessory     │  Host Machine     │
-│  (seed store)├───────────────▶│  provision_key.py │
-└──────────────┘  bulk pipe     └────────┬──────────┘
+┌──────────────┐                ┌───────────────────┐
+│ Android App  │    USB MTB     │  Host Machine     │
+│ (seed vault) ├───────────────▶│  aoa_handshake.py │  ← step 1: AOA handshake
+└──────────────┘   bulk pipe    └───────────────────┘
+       │                                │
+       │                                │ phone is switched to
+       │                                │ accessory mode
+       │                                ▼
+       │      USB Accessory     ┌───────────────────┐
+       └───────────────────────▶│  provisioner      │  ← step 2: seed transfer
+              bulk pipe         │  (Docker)         │
+                                └────────┬──────────┘
                                          │ unix socket
                                          │ /run/signer/signer.socket
                                          ▼
@@ -62,11 +70,13 @@ A Rust binary (axum + tokio) that holds the derived Ed25519 key in memory and ex
 
 **API (Unix socket — no TCP):**
 
-The signer responds to standard HTTP requests over a Unix domain socket. From the host, the simplest way to call it is:
+The signer responds to standard HTTP requests over a Unix domain socket. From a sibling container that mounts the same `cardano-signer-ipc` volume:
 
 ```bash
-curl --unix-socket ./run/signer.socket http://signer/health
+curl --unix-socket /run/signer/signer.socket http://signer/health
 ```
+
+(For host-side access during development, add a bind mount on the signer service as shown in §3 and use `./run/signer.socket`.)
 
 | Method | Endpoint | Description |
 |---|---|---|
@@ -168,18 +178,17 @@ An Android app (Kotlin) that stores the BIP39 mnemonic in Android Keystore with 
 
 **Transfer flow:**
 1. The user plugs the unlocked phone into the host with a USB cable.
-2. The user (on the host) runs `python scripts/provision_key.py`. The script drives the AOA handshake, immediately drops its USB device handle (no claimed interface, nothing for Linux USB autosuspend to park), prints a numbered phone-side checklist, and then **blocks on a keypress prompt** while the user works through the on-phone flow.
+2. The user runs `python scripts/aoa_handshake.py` **on the host**. The script drives the AOA handshake, confirms the phone switched to accessory mode, releases the USB handle, and prints a numbered phone-side checklist.
 3. Android shows *"Use Cardano Seed Vault with this USB accessory?"* — the user taps **Allow** (and is reminded *not* to check "Use by default").
 4. The app launches and auto-navigates from Home directly to the Transfer screen. (If the user happens to be mid-setup — generating or confirming a fresh mnemonic — the auto-nav is suppressed so it doesn't clobber that flow.)
 5. The user taps **Authenticate & Transfer**, approves the biometric prompt, types the passphrase (or leaves it empty), and taps **Continue**. The Transfer screen shows "Transferring seed…" — the app has now opened the bulk file descriptor and is draining the pipe.
-6. The user returns to the host and **presses ENTER**. The host now (and only now) re-finds the device, claims interface 0, opens the bulk endpoints, fires the hello frame against the already-draining pipe, reads the seed, and the in-memory mnemonic on the phone is zeroized. The window between claim and write is microseconds, which is why USB autosuspend never gets a chance to break things.
-7. The host script forwards the seed to the signer over its unix socket.
+6. The user launches the provisioner container: `docker compose --profile provision run --rm provisioner`. The container finds the phone already in accessory mode (via the `/dev/bus/usb` volume mount), claims interface 0, opens the bulk endpoints, fires the hello frame against the already-draining pipe, reads the seed, and forwards it to the signer over its unix socket. The in-memory mnemonic on the phone is zeroized as soon as the seed frame is delivered.
 
-The combination of (a) the keypress sync and (b) the deferred `claim_interface()` is what makes the transfer reliable on flaky cables and on hosts with USB autosuspend enabled. The USB-idle window between AOA handshake and the first bulk transfer collapses from tens of seconds (with a held but idle interface — which Linux will autosuspend) to microseconds (no held interface at all during the wait, then a tight claim → write → read burst once the user is ready).
+**Why the handshake runs on the host, not in Docker:** The AOA handshake causes the phone to re-enumerate with a new USB device address. Docker bind-mounts `/dev/bus/usb` as a frozen snapshot at container-start time — new device nodes the kernel creates after the mount never appear inside the container. By running the handshake on the host first, the phone is already in its final accessory state when the container starts, and the device node is present in the snapshot.
 
 ### 3. Docker Compose
 
-The shipped `docker-compose.yml` defines just the signer; it creates its Unix socket inside a bind-mounted directory so the host (and any other service that mounts the same directory) can reach it:
+The shipped `docker-compose.yml` defines two services: the always-on `cardano-signer` and an on-demand `provisioner` (described in §4 below). They share a named volume so the provisioner — and any other consuming container — can reach the signer's Unix socket without a host-side bind mount:
 
 ```yaml
 services:
@@ -190,46 +199,103 @@ services:
       MAX_LOVELACE_PER_TX: 2000000
       SIGNER_SOCKET_PATH: /run/signer/signer.socket
     volumes:
-      - ./run:/run/signer
+      - cardano-signer-ipc:/run/signer
     restart: unless-stopped
+
+  provisioner:
+    build:
+      context: .
+      dockerfile: provisioner/Dockerfile
+    profiles: ["provision"]        # opt-in: not started by `docker compose up`
+    depends_on: [cardano-signer]
+    environment:
+      SIGNER_SOCKET: /run/signer/signer.socket
+    volumes:
+      - cardano-signer-ipc:/run/signer
+      - /dev/bus/usb:/dev/bus/usb  # USB pass-through for bulk transfer
+    privileged: true               # required for USB device cgroup access
+
+volumes:
+  cardano-signer-ipc:
 ```
 
-A consuming service (e.g. an AI agent container) integrates by mounting the same `./run` directory read-only and dialling the socket inside it:
+A consuming service (e.g. an AI agent container) integrates by mounting the same `cardano-signer-ipc` named volume read-only and dialling the socket inside it:
 
 ```yaml
   local-ai-agent:
     environment:
       SIGNER_SOCKET: /run/signer/signer.socket
     volumes:
-      - ./run:/run/signer:ro
+      - cardano-signer-ipc:/run/signer:ro
     depends_on:
       - cardano-signer
 ```
 
-The signer **does not publish any ports**. Access is granted by mounting the same `./run` directory and dialling the Unix socket file inside it. From the host you can `curl --unix-socket ./run/signer.socket ...`; from a consumer container you call `httpx.HTTPTransport(uds="/run/signer/signer.socket")` (or the equivalent in any other language).
+The signer **does not publish any ports**. Access is granted by mounting the same `cardano-signer-ipc` volume and dialling the Unix socket file inside it. From a consumer container you call `httpx.HTTPTransport(uds="/run/signer/signer.socket")` (or the equivalent in any other language).
+
+For host-side access during development (e.g. to `curl` the socket directly from your laptop), add a bind mount on the signer service in a `docker-compose.override.yml`:
+
+```yaml
+services:
+  cardano-signer:
+    volumes:
+      - ./run:/run/signer
+```
+
+then `curl --unix-socket ./run/signer.socket http://signer/health`.
+
+### 4. Provisioning Container (`provisioner/`)
+
+A minimal one-shot Python container (~140 MB) that reads the seed from the phone over USB and posts it to the signer. The phone must already be in AOA accessory mode — run `scripts/aoa_handshake.py` on the host first (see [Provisioning](#provisioning)). The container mounts the same `cardano-signer-ipc` volume as the signer, opens the already-established bulk pipe, and prints a `/health` snapshot before *and* after the transfer so the run can be verified from `docker compose run` output alone. Then it terminates.
+
+**What it bundles:**
+- `python:3.12-slim` (Debian) + `libusb-1.0-0`
+- `httpx` + `pyusb`
+- `scripts/aoa_client.py`, `scripts/provision_key.py`, and a small `provision_entrypoint.py` wrapper
+
+**Why Debian slim and not Alpine:** `pyusb` locates libusb via `ctypes.util.find_library("usb-1.0")`. On glibc Linux this consults the `ldconfig` cache and works out of the box; on musl Alpine there is no `ldconfig`, so `find_library` returns `None` even when `libusb-1.0.so.0` is present in `/usr/lib`, and pyusb gives up with `NoBackendError: No backend available`. The Alpine workarounds (symlink the unversioned SONAME, install `libusb-dev`, monkey-patch `find_library` via `sitecustomize.py`) are all fragile next to the ~65 MB image-size win, so the image stays on Debian slim where `pyusb` works without hacks.
+
+**Wrapper sequence** (`provisioner/provision_entrypoint.py`):
+1. `GET /health` over the Unix socket — refuses to continue if the signer reports `provisioned: true` (won't accidentally try to re-provision a live signer).
+2. `exec provision_key.py [args...]` — finds the phone already in accessory mode, opens the bulk pipe, reads the seed, and provisions the signer.
+3. `GET /health` again — fails the run with non-zero exit if `provisioned` did not flip to `true`.
+
+The pre/post check makes it impossible for a successful-looking run to leave the signer un-provisioned: any mismatch is caught and surfaced as a non-zero container exit.
+
+**Why `privileged: true`:** the container needs to open USB device nodes (`/dev/bus/usb/...`) for bulk transfers. A narrower alternative is `device_cgroup_rules: ['c 189:* rwm']` which allows only USB major 189.
+
+**Why the AOA handshake runs on the host, not in Docker:** Docker bind-mounts `/dev/bus/usb` as a frozen snapshot at container-start time. When the AOA handshake causes the phone to re-enumerate with a new device address, the new device node never appears inside the container. Running the handshake on the host before the container starts ensures the phone's accessory-mode device node is captured in the snapshot.
+
+Usage is described in [Provisioning](#provisioning) below.
 
 ## Setup
 
 ### Prerequisites
 
-- Docker and Docker Compose
-- Python 3.10+ on the host (for the provisioning script)
+**Always required:**
+- Docker and Docker Compose (with profile support — Compose v2 or newer).
+- An Android phone (API 28+, Android 9 or newer) with the Cardano Seed Vault app installed.
+- A USB cable connecting the phone to the host.
+- **Linux only:** the udev rule at `scripts/99-cardano-seed-vault.rules`. Even when provisioning happens through the privileged container, the rule is still needed to disable Linux USB autosuspend (`power/control=on`) — autosuspend is a host-kernel concern the container can't influence, and without it bulk transfers fail with `[Errno 110]` after the kernel parks an idle accessory device.
+  ```bash
+  sudo cp scripts/99-cardano-seed-vault.rules /etc/udev/rules.d/
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger
+  ```
+- **USB debugging must be DISABLED at runtime.** The seed transfer uses USB Open Accessory, not ADB. With USB debugging on, the phone composes a multi-function gadget (`f_accessory + f_adb`) and the host-side `adbd` daemon contends with the AOA bulk pipe for USB controller bandwidth — bulk transfers then fail with `[Errno 110] Operation timed out`. USB debugging is only needed once, to install the APK via `./gradlew :app:installDebug`. Turn it off afterwards in Settings → System → Developer options.
+
+**Required for the AOA handshake** (runs on the host, not in Docker):
+- Python 3.10+ on the host.
+- `pyusb` (`pip install pyusb`).
 - `libusb-1.0` on the host (used by `pyusb`):
   - **Debian/Ubuntu:** `sudo apt install libusb-1.0-0`
   - **Fedora/RHEL:** `sudo dnf install libusbx`
   - **macOS:** `brew install libusb`
   - **Windows:** install via [Zadig](https://zadig.akeo.ie/) (one-time WinUSB driver setup — pick the Android device from the dropdown, choose "WinUSB", click Replace Driver). Note that this replaces the Android-mode driver for that phone, so you cannot also use it for MTP/PTP file transfer with that PC until you reinstall the original driver.
-- Python dependencies: `pip install -r scripts/requirements.txt` (httpx + pyusb).
-- **Linux only:** the udev rule at `scripts/99-cardano-seed-vault.rules` so non-root users can talk to the phone:
+- **Linux only:** add `$USER` to `plugdev` so the udev rule's `GROUP="plugdev"` lets the host script open the device without `sudo`:
   ```bash
-  sudo cp scripts/99-cardano-seed-vault.rules /etc/udev/rules.d/
-  sudo udevadm control --reload-rules
-  sudo udevadm trigger
   sudo usermod -aG plugdev $USER  # log out and back in for this to take effect
   ```
-- An Android phone (API 28+, Android 9 or newer) with the Cardano Seed Vault app installed.
-- A USB cable connecting the phone to the host.
-- **USB debugging must be DISABLED at runtime.** The seed transfer uses USB Open Accessory, not ADB. With USB debugging on, the phone composes a multi-function gadget (`f_accessory + f_adb`) and the host-side `adbd` daemon contends with the AOA bulk pipe for USB controller bandwidth — bulk transfers from `provision_key.py` then fail with `[Errno 110] Operation timed out`. USB debugging is only needed once, to install the APK via `./gradlew :app:installDebug`. Turn it off afterwards in Settings → System → Developer options. The provisioning script will detect the ADB interface and refuse to continue with a clear error if you forget.
 
 ### Initial Setup
 
@@ -242,61 +308,102 @@ The signer **does not publish any ports**. Access is granted by mounting the sam
    CARDANO_NETWORK=mainnet docker compose up -d
    ```
 
-2. **Verify the signer is running but unprovisioned:**
+2. **Verify the signer is running:**
    ```bash
-   curl --unix-socket ./run/signer.socket http://signer/health
-   # {"provisioned":false,"uptime_seconds":5}
+   docker compose ps cardano-signer
    ```
 
-   The bind-mounted `./run/signer.socket` should be present and chmod 0666 (the signer chmods it after binding). If you see "No such file" the signer hasn't started yet — check `docker compose logs cardano-signer`.
+   The signer creates its Unix socket at `/run/signer/signer.socket` inside the container, on the `cardano-signer-ipc` named volume — there is **no host-visible socket** in the default setup. The provisioner container in the next section does its own `/health` check before doing anything, so a separate verification pass isn't needed.
+
+   The signer's image is `FROM scratch` and has no shell, so `docker compose exec cardano-signer sh` won't work — there is nothing to exec into. If the signer crash-loops, inspect with `docker compose logs cardano-signer`. For host-visible socket access during development, add a bind mount as described in §3 above.
 
 ## Provisioning
 
-### Step-by-step
+Provisioning is a two-step process: a host-side AOA handshake followed by a container-side seed transfer.
 
-1. Plug your phone into the host with a USB cable, then unlock the phone (the screen must be on for AOA mode to negotiate).
+### Step 1: AOA handshake on the host
 
-2. Run the provisioning script on the host:
+Run the handshake script on the **host** (not in Docker). This switches the phone from MTP to AOA accessory mode and guides you through the on-phone consent flow:
+
+```bash
+python3 scripts/aoa_handshake.py
+```
+
+The script prints a numbered checklist. On your phone:
+1. Tap **Allow** on "Use Cardano Seed Vault with this USB accessory?" (do NOT check "Use by default")
+2. Tap **Authenticate & Transfer**
+3. Approve the biometric prompt
+4. Enter your passphrase (or leave empty) and tap **Continue**
+5. Wait for "Transferring seed…" to appear
+
+> **Requires:** Python 3.10+ and `pyusb` on the host (`pip install pyusb`). See [Prerequisites](#prerequisites).
+
+### Step 2: Seed transfer via the provisioner container
+
+Once the phone shows "Transferring seed…", launch the provisioner container:
+
+```bash
+# Preprod (default), no extra allowlisted recipients
+docker compose --profile provision run --rm provisioner
+
+# Devnet (uses testnet address derivation, same as preprod)
+docker compose --profile provision run --rm provisioner --network devnet
+
+# Mainnet
+docker compose --profile provision run --rm provisioner --network mainnet
+
+# With one or more additional allowlisted recipient addresses
+docker compose --profile provision run --rm provisioner \
+    --additional-recipient addr_test1qq... \
+    --additional-recipient addr_test1xy...
+
+# Show the underlying provision_key.py options
+docker compose --profile provision run --rm provisioner --help
+```
+
+`--rm` removes the container instance once it exits. Anything after the service name is forwarded to `provision_key.py`. The container has `depends_on: cardano-signer`, so the signer service is started automatically if it isn't already running.
+
+A successful run looks like:
+
+```
+==> Health check (before provisioning)
+  /health -> {"provisioned": false, "uptime_seconds": 3}
+
+==> Running provision_key.py
+Step 1/3: Fetching seed from phone over USB…
+  Bulk pipe open — transferring seed…
+  Received 24-word mnemonic
+Step 2/3: Provisioning signer at unix:/run/signer/signer.socket…
+  Signer provisioned — address: addr_test1...
+Step 3/3: Verifying signer…
+  Health OK, address confirmed
+
+==> Health check (after provisioning)
+  /health -> {"provisioned": true, "uptime_seconds": 12}
+==> Provisioning verified successfully.
+```
+
+The container exits immediately after the post-check so no orphaned state lingers. If anything goes wrong, the wrapper prints a `FAILED:` line and exits with status 1.
+
+> **Linux: keep the udev rule installed.** The rule's `power/control=on` setting disables Linux USB autosuspend — a host-kernel concern the container can't influence. Without it, the kernel parks idle accessory devices in low-power mode and the bulk transfer fails with `[Errno 110]`.
+
+### Directly from the host (development)
+
+For development against a host-visible socket, you can run `provision_key.py` directly on the host instead of in the container. This requires the host-side prerequisites listed in [Setup → Prerequisites](#prerequisites) and an extra bind mount on the signer service so the host can see `./run/signer.socket`.
+
+1. Run the AOA handshake and complete the on-phone flow (same as step 1 above):
    ```bash
-   # Preprod (default), no extra allowlisted recipients
-   python scripts/provision_key.py
-
-   # Devnet (uses testnet address derivation, same as preprod)
-   python scripts/provision_key.py --network devnet
-
-   # Mainnet
-   python scripts/provision_key.py --network mainnet
-
-   # With one or more additional allowlisted recipient addresses
-   python scripts/provision_key.py \
-       --additional-recipient addr_test1qq... \
-       --additional-recipient addr_test1xy...
+   python3 scripts/aoa_handshake.py
    ```
 
-   The script does the AOA handshake, prints a numbered phone-side checklist, and then **blocks on a keypress prompt**. There is no USB I/O during the wait — the script is just sitting on `input()`. Take as long as you need on the phone; the host will not time out.
+2. Run the provisioning script directly on the host (instead of the container):
+   ```bash
+   python scripts/provision_key.py --signer-socket ./run/signer.socket
+   ```
 
-3. The script flips the phone into USB Open Accessory mode. Android pops up a system dialog: *"Use Cardano Seed Vault with this USB accessory?"* — tap **Allow**.
+   The script finds the phone already in accessory mode, opens the bulk pipe, reads the seed, and provisions the signer over the host-visible unix socket.
 
-   > **Important:** do NOT check "Use by default for this USB accessory". You want this prompt to appear every time, so a future malicious cable cannot reuse your last decision.
-
-4. The Cardano Seed Vault app launches and auto-navigates from Home directly to the Transfer screen — no manual tap on "Transfer" is needed. (If you happen to be mid-setup with a fresh mnemonic, the auto-nav is suppressed so it doesn't interrupt you. Finish setup, then open Transfer manually.)
-
-5. Tap **Authenticate & Transfer** on the Transfer screen, approve the biometric prompt, then enter your passphrase (or leave it empty if you didn't set one) and tap **Continue**. The Transfer screen will show "Transferring seed…" — the app has now opened the bulk endpoint and is waiting for the host to write its hello frame.
-
-6. **Return to the host terminal and press ENTER.** The script immediately fires the bulk write against the already-draining pipe, reads the seed in a single frame, and the phone's in-memory copy is zeroized. The Transfer screen shows "Seed delivered successfully".
-
-7. The script then:
-   - Dials the signer's unix socket (`./run/signer.socket` by default)
-   - POSTs the seed + the allowlist to the signer's `/provision` endpoint
-   - Verifies `/health` shows `provisioned: true` and `/address` matches
-   - Prints the full list of allowlisted recipient addresses
-   - Zeroizes the mnemonic in the script's memory (best-effort)
-
-> **Why a keypress, and why no held interface during the wait?** The script uses a *two-phase* AOA session. Phase 1 (`__enter__`) drives the AOA control transfers so the phone re-enumerates with the accessory PID and the system consent dialog appears, then immediately drops the host-side device handle — **no `claim_interface`**. Phase 2 (`open_endpoints()`) runs *after* you press ENTER: it re-finds the device, claims interface 0, and opens the bulk endpoints. The script then writes the hello frame milliseconds later. This sidesteps Linux USB autosuspend, which would otherwise park an idle claimed interface in low-power mode during the 30+ s human-driven flow and cause the first bulk write to fail with `Operation timed out` even though the device is still visible to `lsusb`.
-
-If the cable genuinely drops between the handshake and your keypress, the script's `open_endpoints()` will fail to re-find the device with a clear error ("Phone is no longer in accessory mode") and you can simply rerun.
-
-If you have **more than one** AOA-capable Android phone connected at once, the script refuses to guess and exits. Pass `--device-serial <USB_SERIAL>` to choose explicitly.
+If you have **more than one** AOA-capable Android phone connected at once, both scripts refuse to guess and exit. Pass `--device-serial <USB_SERIAL>` to choose explicitly.
 
 ### Network mapping
 
@@ -329,7 +436,9 @@ To wipe the keys from the signer (e.g. when done for the day, or before re-provi
 
 This restarts the signer container. Since keys are held in memory only, they are destroyed on process exit. The script waits for the signer to recreate its unix socket and confirms it reports `provisioned: false` via `curl --unix-socket`.
 
-To re-provision after deprovisioning, run `provision_key.py` again.
+> **Note:** the script's verification step expects a host-visible socket at `./run/signer.socket`. With the default named-volume setup there is no such file — the actual deprovisioning (the container restart) still happens, but the verification loop will time out. To restore host visibility, add the bind mount described in §3 via `docker-compose.override.yml`. Alternatively, re-run `docker compose --profile provision run --rm provisioner` afterwards: its pre-check will print the signer's `/health` and assert `provisioned: false` before doing anything else.
+
+To re-provision after deprovisioning, run the provisioner container again (or `provision_key.py` directly if you're on the host-script path).
 
 ## Threat Model
 
@@ -364,9 +473,12 @@ To re-provision after deprovisioning, run `provision_key.py` again.
 | `android/.../crypto/accessory/Framing.kt` | Length-prefixed JSON framing helpers |
 | `android/.../crypto/accessory/AccessoryEvents.kt` | Activity↔ViewModel bridge for USB intents |
 | `android/.../res/xml/accessory_filter.xml` | USB accessory match rules (manufacturer/model/version) |
-| `scripts/aoa_client.py` | Host-side AOA handshake + framing helper |
-| `scripts/provision_key.py` | Host provisioning script (AOA transport) |
+| `scripts/aoa_client.py` | AOA handshake + framing library (shared by host and container) |
+| `scripts/aoa_handshake.py` | Host-side script: switch phone to AOA accessory mode |
+| `scripts/provision_key.py` | Container-side script: bulk transfer + signer provisioning |
 | `scripts/deprovision.sh` | Host deprovisioning script |
-| `scripts/requirements.txt` | Python deps (httpx, pyusb) |
-| `scripts/99-cardano-seed-vault.rules` | Linux udev rule (USB access without sudo) |
-| `docker-compose.yml` | Container orchestration with socket bind mount |
+| `scripts/requirements.txt` | Python deps for the host script (httpx, pyusb) |
+| `scripts/99-cardano-seed-vault.rules` | Linux udev rule (USB access without sudo + autosuspend off) |
+| `provisioner/Dockerfile` | Minimal Debian slim Python image bundling the provisioning flow |
+| `provisioner/provision_entrypoint.py` | One-shot wrapper: pre-health check → `provision_key.py` → post-health check |
+| `docker-compose.yml` | Container orchestration: signer service + on-demand provisioner profile |
