@@ -184,8 +184,6 @@ An Android app (Kotlin) that stores the BIP39 mnemonic in Android Keystore with 
 5. The user taps **Authenticate & Transfer**, approves the biometric prompt, types the passphrase (or leaves it empty), and taps **Continue**. The Transfer screen shows "Transferring seed…" — the app has now opened the bulk file descriptor and is draining the pipe.
 6. The user launches the provisioner container: `docker compose --profile provision run --rm provisioner`. The container finds the phone already in accessory mode (via the `/dev/bus/usb` volume mount), claims interface 0, opens the bulk endpoints, fires the hello frame against the already-draining pipe, reads the seed, and forwards it to the signer over its unix socket. The in-memory mnemonic on the phone is zeroized as soon as the seed frame is delivered.
 
-**Why the handshake runs on the host, not in Docker:** The AOA handshake causes the phone to re-enumerate with a new USB device address. Docker bind-mounts `/dev/bus/usb` as a frozen snapshot at container-start time — new device nodes the kernel creates after the mount never appear inside the container. By running the handshake on the host first, the phone is already in its final accessory state when the container starts, and the device node is present in the snapshot.
-
 ### 3. Docker Compose
 
 The shipped `docker-compose.yml` defines two services: the always-on `cardano-signer` and an on-demand `provisioner` (described in §4 below). They share a named volume so the provisioner — and any other consuming container — can reach the signer's Unix socket without a host-side bind mount:
