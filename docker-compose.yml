@@ -6,7 +6,7 @@ services:
     environment:
       MAX_TX_PER_HOUR: 10
       MAX_LOVELACE_PER_TX: 2000000
-      SIGNER_SOCKET_PATH: /run/signer/signer.socket
+      CARDANO_SIGNER_SOCKET: /run/signer/signer.socket
     volumes:
       # Named volume so the provisioner (and any future client) can mount the
       # same /run/signer directory and reach the unix socket the signer creates
@@ -34,7 +34,7 @@ services:
     depends_on:
       - cardano-signer
     environment:
-      SIGNER_SOCKET: /run/signer/signer.socket
+     CARDANO_SIGNER_SOCKET: /run/signer/signer.socket
     volumes:
       # Same named volume the signer mounts — gives us /run/signer/signer.socket.
       - cardano-signer-ipc:/run/signer

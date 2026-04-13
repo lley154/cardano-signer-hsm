@@ -66,7 +66,7 @@ A Rust binary (axum + tokio) that holds the derived Ed25519 key in memory and ex
 |---|---|---|
 | `MAX_TX_PER_HOUR` | 10 | Rate limit on signing requests |
 | `MAX_LOVELACE_PER_TX` | 50,000,000 | Per-transaction value cap (50 ADA) — enforced as the sum of outputs sent to non-self addresses. Change outputs to the wallet's own address do not count. |
-| `SIGNER_SOCKET_PATH` | `/run/signer/signer.socket` | Path inside the container where the unix socket is created |
+| `CARDANO_SIGNER_SOCKET` | `/run/signer/signer.socket` | Path inside the container where the unix socket is created |
 
 **API (Unix socket — no TCP):**
 
@@ -195,7 +195,7 @@ services:
     environment:
       MAX_TX_PER_HOUR: 10
       MAX_LOVELACE_PER_TX: 2000000
-      SIGNER_SOCKET_PATH: /run/signer/signer.socket
+      CARDANO_SIGNER_SOCKET: /run/signer/signer.socket
     volumes:
       - cardano-signer-ipc:/run/signer
     restart: unless-stopped
@@ -207,7 +207,7 @@ services:
     profiles: ["provision"]        # opt-in: not started by `docker compose up`
     depends_on: [cardano-signer]
     environment:
-      SIGNER_SOCKET: /run/signer/signer.socket
+     CARDANO_SIGNER_SOCKET: /run/signer/signer.socket
     volumes:
       - cardano-signer-ipc:/run/signer
       - /dev/bus/usb:/dev/bus/usb  # USB pass-through for bulk transfer
@@ -222,7 +222,7 @@ A consuming service (e.g. an AI agent container) integrates by mounting the same
 ```yaml
   local-ai-agent:
     environment:
-      SIGNER_SOCKET: /run/signer/signer.socket
+     CARDANO_SIGNER_SOCKET: /run/signer/signer.socket
     volumes:
       - cardano-signer-ipc:/run/signer:ro
     depends_on:

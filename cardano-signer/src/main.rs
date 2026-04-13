@@ -21,7 +21,7 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(50_000_000);
 
-    let socket_path: PathBuf = std::env::var("SIGNER_SOCKET_PATH")
+    let socket_path: PathBuf = std::env::var("CARDANO_SIGNER_SOCKET")
         .unwrap_or_else(|_| "/run/signer/signer.socket".to_string())
         .into();
 

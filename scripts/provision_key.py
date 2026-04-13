@@ -138,7 +138,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--signer-socket",
-        default=os.environ.get("SIGNER_SOCKET", DEFAULT_SIGNER_SOCKET),
+        default=os.environ.get("CARDANO_SIGNER_SOCKET", DEFAULT_SIGNER_SOCKET),
         help=f"Path to the signer's unix socket (default: {DEFAULT_SIGNER_SOCKET}; "
              "or $SIGNER_SOCKET env var)",
     )

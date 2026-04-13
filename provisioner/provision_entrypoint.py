@@ -21,7 +21,7 @@ import sys
 
 import httpx
 
-SOCKET = os.environ.get("SIGNER_SOCKET", "/run/signer/signer.socket")
+SOCKET = os.environ.get("CARDANO_SIGNER_SOCKET", "/run/signer/signer.socket")
 
 
 def health_check(label: str, *, expect_provisioned: bool) -> None:
